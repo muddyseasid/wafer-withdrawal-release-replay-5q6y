@@ -1,0 +1,87 @@
+{
+  "policy_name": "cp28nm-radial-baseline-v1",
+  "recipe_id": "CP-LOGIC-28NM-EDGE4",
+  "max_lateness_sec": 900,
+  "ring_specs": {
+    "center": {
+      "population_dies": 160,
+      "planned_propensity": 0.92,
+      "prior_fail_rate": 0.018,
+      "shrinkage_strength": 18.0,
+      "channel_baselines": {
+        "vth_mv": {"center": 420.0, "scale": 14.0, "weight": 0.45},
+        "iddq_ua": {"center": 8.5, "scale": 1.6, "weight": 0.35},
+        "rds_ohm": {"center": 42.0, "scale": 3.5, "weight": 0.20}
+      }
+    },
+    "mid_ring": {
+      "population_dies": 220,
+      "planned_propensity": 0.68,
+      "prior_fail_rate": 0.024,
+      "shrinkage_strength": 20.0,
+      "channel_baselines": {
+        "vth_mv": {"center": 423.0, "scale": 15.0, "weight": 0.45},
+        "iddq_ua": {"center": 9.0, "scale": 1.8, "weight": 0.35},
+        "rds_ohm": {"center": 43.0, "scale": 3.8, "weight": 0.20}
+      }
+    },
+    "outer_ring": {
+      "population_dies": 180,
+      "planned_propensity": 0.28,
+      "prior_fail_rate": 0.042,
+      "shrinkage_strength": 24.0,
+      "channel_baselines": {
+        "vth_mv": {"center": 428.0, "scale": 17.0, "weight": 0.45},
+        "iddq_ua": {"center": 10.2, "scale": 2.2, "weight": 0.35},
+        "rds_ohm": {"center": 45.0, "scale": 4.2, "weight": 0.20}
+      }
+    },
+    "edge_bevel": {
+      "population_dies": 120,
+      "planned_propensity": 0.12,
+      "prior_fail_rate": 0.085,
+      "shrinkage_strength": 28.0,
+      "channel_baselines": {
+        "vth_mv": {"center": 436.0, "scale": 20.0, "weight": 0.45},
+        "iddq_ua": {"center": 12.0, "scale": 2.8, "weight": 0.35},
+        "rds_ohm": {"center": 48.0, "scale": 5.0, "weight": 0.20}
+      }
+    }
+  },
+  "normalization": {
+    "clip_z": 6.0,
+    "variance_floor": 1e-9,
+    "propensity_floor": 0.04,
+    "max_ipw_weight": 25.0
+  },
+  "calibration": {
+    "temperature": 1.35,
+    "intercept": -1.85,
+    "ood_energy_threshold": 4.8,
+    "ood_z_threshold": 5.5,
+    "min_coverage_ratio": 0.35,
+    "monotone_bins": [
+      {"upper": 0.10, "value": 0.03},
+      {"upper": 0.25, "value": 0.14},
+      {"upper": 0.45, "value": 0.32},
+      {"upper": 0.65, "value": 0.56},
+      {"upper": 0.85, "value": 0.78},
+      {"upper": 1.00, "value": 0.94}
+    ]
+  },
+  "drift": {
+    "window_size": 12,
+    "warn_psi": 0.15,
+    "alert_psi": 0.28,
+    "warn_yield_drop": 0.035,
+    "alert_yield_drop": 0.070
+  },
+  "disposition": {
+    "release_max_prob": 0.18,
+    "retest_max_prob": 0.42,
+    "hold_max_prob": 0.68,
+    "min_edge_effective_n": 4.0,
+    "edge_preserve_margin": 0.06,
+    "stop_lot_consecutive_alerts": 2
+  }
+}

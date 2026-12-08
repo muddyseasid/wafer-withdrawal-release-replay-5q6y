@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wafer-probe-stat"
+version = "1.0.0"
+description = "Online spatial yield monitoring, blindspot sampling correction, and wafer disposition service for semiconductor probe stations."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+wafer-probe-stat = "wafer_probe_stat.cli:main"

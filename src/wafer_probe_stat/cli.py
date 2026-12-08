@@ -39,6 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuzz.add_argument("--iterations", type=int, default=40, help="Number of randomized rounds")
     p_fuzz.add_argument("--data-dir", default=None, help="Directory for SQLite WAL state")
 
+    p_replay = sub.add_parser(
+        "replay-check",
+        help="Verify out-of-order causal replay matches full recompute within time/memory budget",
+    )
+    p_replay.add_argument("--wafers", type=int, default=30, help="Wafers in the synthetic lot")
+    p_replay.add_argument("--seed", type=int, default=20261208, help="Deterministic random seed")
+    p_replay.add_argument("--data-dir", default=None, help="Directory for SQLite WAL state")
+
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP API server")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host address")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port number")
@@ -80,6 +88,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fuzz":
         res = _run_with_coordinator(
             args.data_dir, lambda c: c.run_fuzz(seed=args.seed, iterations=args.iterations)
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "replay-check":
+        res = _run_with_coordinator(
+            args.data_dir, lambda c: c.run_replay_check(wafers=args.wafers, seed=args.seed)
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

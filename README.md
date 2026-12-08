@@ -24,6 +24,9 @@ PYTHONPATH=src python3 -m wafer_probe_stat.cli bench --items 600
 # 随机切分、极端数值与乱序撤回稳健性校验
 PYTHONPATH=src python3 -m wafer_probe_stat.cli fuzz --seed 42 --iterations 40
 
+# 乱序因果回放 vs 全量复算的终态一致性与耗时/峰值内存对比
+PYTHONPATH=src python3 -m wafer_probe_stat.cli replay-check --wafers 30
+
 # 启动 HTTP 服务（默认监听 0.0.0.0:8000）
 PYTHONPATH=src python3 -m wafer_probe_stat.cli serve --host 0.0.0.0 --port 8000
 ```
@@ -60,6 +63,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 │   ├── yield_logit_calibrator/       # 风险概率校准与分布外拒判
 │   ├── lot_drift_sentinel/           # 批次滑窗空间漂移监测与回溯清理
 │   ├── lot_disposition_arbiter/      # 放行、复测、工程扣留与停线裁决
+│   ├── causal_replay_engine/         # 撤回因果重算、断点续算、临时扣留规划与放行清单
 │   └── fab_policy_wal/               # SQLite WAL 工艺版本管理与幂等决策台账
 └── tests/                            # 分模块单元测试与 CLI/HTTP 集成测试
 ```
@@ -74,6 +78,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 | `POST` | `/api/v1/policies/publish` | 基于乐观锁发布新版工艺基线或灰度版本 |
 | `POST` | `/api/v1/policies/rollback` | 回滚至历史工艺版本并清理旧版漂移缓存 |
 | `POST` | `/api/v1/wafers/evaluate` | 提交单晶圆电测流并生成片级放行裁决 |
-| `POST` | `/api/v1/wafers/withdraw` | 撤回迟到或误测晶圆并触发因果窗口重算 |
-| `GET` | `/api/v1/lots/<lot_id>/summary` | 查询批次滑窗漂移状态与统计摘要 |
+| `POST` | `/api/v1/wafers/withdraw` | 撤回迟到或误测晶圆并触发幂等因果窗口重算（含临时扣留计划） |
+| `POST` | `/api/v1/lots/<lot_id>/replay/resume` | 断点续算未完成的因果重放任务 |
+| `GET` | `/api/v1/lots/<lot_id>/replay/jobs` | 列出批次重放任务与状态 |
+| `GET` | `/api/v1/lots/<lot_id>/release-manifest` | 查询撤回/重放后仍可放行的晶圆清单 |
+| `GET` | `/api/v1/lots/<lot_id>/summary` | 查询批次滑窗漂移状态、统计摘要与放行清单 |
 | `GET` | `/api/v1/decisions` | 查询持久化决策台账记录 |

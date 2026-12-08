@@ -20,6 +20,7 @@
 | `lot_drift_sentinel` | 批次滑窗空间分布漂移监测、退化窗口保护、因果时间截断与撤回重算 | `GET /api/v1/lots/<lot_id>/summary` | `src/wafer_probe_stat/lot_drift_sentinel/contracts.py`, `src/wafer_probe_stat/lot_drift_sentinel/service.py` | `tests/test_lot_drift_sentinel.py` |
 | `lot_disposition_arbiter` | 漏检停线控制与边缘抽样良率保护之间的多目标裁决及台账落盘 | `POST /api/v1/wafers/evaluate` / `GET /api/v1/decisions` | `src/wafer_probe_stat/lot_disposition_arbiter/contracts.py`, `src/wafer_probe_stat/lot_disposition_arbiter/service.py` | `tests/test_lot_disposition_arbiter.py` |
 | `fab_policy_wal` | SQLite WAL 工艺基线版本库、乐观锁发布、灰度与回滚控制、漂移检查点与决策幂等台账 | `GET /api/v1/policies/active` / `POST /api/v1/policies/publish` / `POST /api/v1/policies/rollback` | `src/wafer_probe_stat/fab_policy_wal/contracts.py`, `src/wafer_probe_stat/fab_policy_wal/service.py` | `tests/test_fab_policy_wal.py` |
+| `causal_replay_engine` | 误测片撤回的因果窗口重算、可断点续算的重放任务、临时扣留规划与放行清单、同版基线锁定及乱序回放等价校验 | `POST /api/v1/wafers/withdraw` / `POST /api/v1/lots/<lot_id>/replay/resume` / `GET /api/v1/lots/<lot_id>/release-manifest` | `src/wafer_probe_stat/causal_replay_engine/contracts.py`, `src/wafer_probe_stat/causal_replay_engine/service.py`, `src/wafer_probe_stat/causal_replay_engine/hold_planner.py` | `tests/test_causal_replay_engine.py` |
 
 ## 3. 跨模块状态与版本传播链路
 
@@ -44,6 +45,27 @@
 - **流批与重排一致性**：同一晶圆晶粒集无论逐条送入、任意分块还是随机打乱输入顺序，各环形分区统计量、标准化结果与放行概率均保持一致。
 - **因果时间隔离**：按事件时间查询任意历史切面时，晚于切面时间的电测片不会影响该切面的漂移判定。
 - **版本单调与幂等台账**：相同晶圆电测负载在同一工艺版本下重复评估不会产生重复放行记录，版本切换后重新评估则产出带新版本号的独立快照。
+
+## 5A. 误测片撤回与因果重算不变式
+
+`causal_replay_engine` 围绕“探针台撤回误测片”这一事件，落实以下可验证的工程不变式：
+
+1. **撤回后批次查询报出仍可放行的晶圆**：撤回把误测片的特征快照与决策行标记 `retracted`，`GET /api/v1/lots/<lot_id>/release-manifest` 只汇总当前有效（未撤回、未被重算取代、动作为 `RELEASE` 且未被临时扣留）的晶圆；撤回片与扣留片绝不进入放行清单。
+2. **漂移重算带动后续片改判、早于撤回片的原判照旧**：撤回时刻 `recalculate_from_ts` 之后的下游片进入因果重放，按重算后的滑窗漂移重新裁决；严格早于撤回时刻的晶圆在因果上不受影响，其旧决策仅在 `event_ts >= boundary` 范围外被保留（决策取代 SQL 带边界条件），逐片断言原判不变。
+3. **并发换版时同版基线**：重放任务在创建时固化 `(policy_version, policy_hash)`，任务内每次漂移计算与裁决都经 `get_policy_version(job.policy_version)` 取同一快照并校验哈希；即使期间发布了新基线，已建任务仍按旧版基线完成。换版后新到晶圆的评估才使用新版。协调器以单把 `RLock` 串行化评估、发布、撤回与重放，任何一次放行的漂移与判定不会跨版拼接。
+4. **中断恢复与撤回幂等**：重放进度（`processed_wafer_ids`、`last_processed_ts`、状态机 `PENDING/RUNNING/COMPLETED`）逐片落盘，`step_budget` 可模拟中断后续算，已处理片不重复出判；`wafer_withdrawals` 表对 `(lot_id, wafer_id)` 建主键，重复撤回返回首个任务且 `idempotent=true`，撤回只生效一次。
+5. **重算期间先扣哪些片（避免整批扣留拖住出站）**：`ReplayHoldPlanner` 只在“当前本可放行”的下游片中，按逃逸风险（校准缺陷概率降序、漂移严重度、事件时间、片号）选风险最高的 `replay_hold_quota` 张做 `PROVISIONAL_HOLD`；工程扣留/停线/复测片本就无法出站，不占用扣留名额；早于撤回片的晶圆永不被扣留。其余可放行片保持可出站，待重放追平后自动解除门控（任务完成清空 `replay_gates`）。
+6. **乱序电测回放与全量复算终态一致且资源不超标**：增量重放与 `durable_full_recompute` 复用完全相同的逐片计算与持久化步骤，前者只处理受影响后缀（确定性的真子集，逐片步数严格不多于全量），因此逐片工作集不超过全量复算；`verify_replay_against_full_recompute` 同时断言终态裁决逐片一致、后缀为子集，并输出墙钟与 `tracemalloc` 峰值对比。固定的任务/前缀建账开销与批量无关，逐片成本与峰值内存均在有界裕量内。
+
+### 5A.1 新增持久化表与状态
+
+| 表 | 主键 | 职责 |
+|---|---|---|
+| `wafer_feature_snapshots` | `(lot_id, wafer_id)` | 首评时固化的确定性逐片特征，重放无需重解析原始晶粒流；`retracted` 标记撤回 |
+| `wafer_withdrawals` | `(lot_id, wafer_id)` | 撤回登记，主键保证重复撤回只生效一次并关联首个重放任务 |
+| `replay_jobs` | `job_id` | 可断点续算的重放任务（状态机、已处理片、扣留片、取代计数、同版基线） |
+| `replay_gates` | `(lot_id, wafer_id)` | 重放期间的片级门控（临时扣留/可放行/版本不符跳过/已定稿） |
+| `decision_snapshots` 新增列 | — | `superseded_by_job`、`replay_seq` 区分被某次重算取代的历史裁决与当前有效裁决 |
 
 ## 6. 当前范围与运行边界
 

@@ -6,18 +6,24 @@ from decimal import Decimal
 import math
 from pathlib import Path
 import random
+import threading
 import time
 import tracemalloc
 from typing import Any
 
 from wafer_probe_stat.blindspot_ipw_corrector import BlindspotIPWCorrector
+from wafer_probe_stat.causal_replay_engine import CausalReplayEngine
 from wafer_probe_stat.die_stream_ingest import (
     VALID_RINGS,
     DieGridView,
     DieStreamIngestService,
     parse_utc_timestamp,
 )
-from wafer_probe_stat.fab_policy_wal import FabPolicyWalStore
+from wafer_probe_stat.fab_policy_wal import (
+    FabPolicyWalStore,
+    ReplayJobStatus,
+    WaferFeatureSnapshot,
+)
 from wafer_probe_stat.lot_disposition_arbiter import LotDispositionArbiter
 from wafer_probe_stat.lot_drift_sentinel import LotDriftSentinel
 from wafer_probe_stat.radial_moments_engine import (
@@ -139,6 +145,9 @@ class WaferProbeCoordinator:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "wafer_probe.db"
+        # Serializes multi-step evaluate/withdraw/replay flows so a concurrent
+        # policy publish can never split one release across two baseline versions.
+        self._mutation_lock = threading.RLock()
         self.policy_store = FabPolicyWalStore(self.db_path, config_path=config_path)
         active = self.policy_store.get_active_policy()
         self.ingestor = DieStreamIngestService(max_lateness_sec=active.max_lateness_sec)
@@ -148,6 +157,20 @@ class WaferProbeCoordinator:
         self.calibrator = YieldLogitCalibrator()
         self.drift_sentinel = LotDriftSentinel(policy_store=self.policy_store)
         self.arbiter = LotDispositionArbiter(policy_store=self.policy_store)
+        configured_quota = self._read_hold_quota(active)
+        self.replay_engine = CausalReplayEngine(
+            policy_store=self.policy_store,
+            arbiter=self.arbiter,
+            hold_quota=configured_quota,
+        )
+
+    @staticmethod
+    def _read_hold_quota(policy) -> int:
+        raw = policy.disposition.get("replay_hold_quota", 3)
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 3
 
     def close(self) -> None:
         self.policy_store.close()
@@ -174,21 +197,27 @@ class WaferProbeCoordinator:
         canary: bool = False,
         reason: str = "",
     ) -> dict[str, Any]:
-        bundle = self.policy_store.publish_policy(
-            expected_version=expected_version,
-            patch=patch,
-            actor=actor,
-            canary=canary,
-            reason=reason,
-        )
-        purged_lots = 0
-        if not canary:
-            self.normalizer.invalidate_cache()
-            self.ipw_corrector.invalidate_cache()
-            self.calibrator.invalidate_cache()
-            self.ingestor.max_lateness_sec = float(bundle.max_lateness_sec)
-            purged_lots = self.drift_sentinel.purge_stale_states(bundle)
-        return {"policy": bundle.to_dict(), "purged_lot_caches": purged_lots}
+        with self._mutation_lock:
+            bundle = self.policy_store.publish_policy(
+                expected_version=expected_version,
+                patch=patch,
+                actor=actor,
+                canary=canary,
+                reason=reason,
+            )
+            purged_lots = 0
+            if not canary:
+                self.normalizer.invalidate_cache()
+                self.ipw_corrector.invalidate_cache()
+                self.calibrator.invalidate_cache()
+                self.ingestor.max_lateness_sec = float(bundle.max_lateness_sec)
+                purged_lots = self.drift_sentinel.purge_stale_states(bundle)
+            self.replay_engine = CausalReplayEngine(
+                policy_store=self.policy_store,
+                arbiter=self.arbiter,
+                hold_quota=self._read_hold_quota(bundle),
+            )
+            return {"policy": bundle.to_dict(), "purged_lot_caches": purged_lots}
 
     def rollback_policy(
         self,
@@ -197,22 +226,28 @@ class WaferProbeCoordinator:
         actor: str = "engineer",
         reason: str = "",
     ) -> dict[str, Any]:
-        restored, purged_db = self.policy_store.rollback_policy(
-            expected_version=expected_version,
-            target_version=target_version,
-            actor=actor,
-            reason=reason,
-        )
-        self.normalizer.invalidate_cache()
-        self.ipw_corrector.invalidate_cache()
-        self.calibrator.invalidate_cache()
-        self.ingestor.max_lateness_sec = float(restored.max_lateness_sec)
-        purged_mem = self.drift_sentinel.purge_stale_states(restored)
-        return {
-            "policy": restored.to_dict(),
-            "purged_db_checkpoints": purged_db,
-            "purged_mem_caches": purged_mem,
-        }
+        with self._mutation_lock:
+            restored, purged_db = self.policy_store.rollback_policy(
+                expected_version=expected_version,
+                target_version=target_version,
+                actor=actor,
+                reason=reason,
+            )
+            self.normalizer.invalidate_cache()
+            self.ipw_corrector.invalidate_cache()
+            self.calibrator.invalidate_cache()
+            self.ingestor.max_lateness_sec = float(restored.max_lateness_sec)
+            purged_mem = self.drift_sentinel.purge_stale_states(restored)
+            self.replay_engine = CausalReplayEngine(
+                policy_store=self.policy_store,
+                arbiter=self.arbiter,
+                hold_quota=self._read_hold_quota(restored),
+            )
+            return {
+                "policy": restored.to_dict(),
+                "purged_db_checkpoints": purged_db,
+                "purged_mem_caches": purged_mem,
+            }
 
     def _evaluate_wafer_core(
         self,
@@ -271,52 +306,181 @@ class WaferProbeCoordinator:
         prefer_canary: bool = False,
         persist: bool = True,
     ) -> dict[str, Any]:
-        policy, batch, moments, norm, yield_corr, calib, drift, decision = self._evaluate_wafer_core(
-            payload=payload, prefer_canary=prefer_canary, persist=persist
-        )
-        return {
-            "ok": True,
-            "policy_version": policy.version,
-            "policy_hash": policy.policy_hash,
-            "wafer": batch.to_summary_dict(),
-            "moments": moments.to_dict(),
-            "normalization": norm.to_dict(),
-            "yield_correction": yield_corr.to_dict(),
-            "calibration": calib.to_dict(),
-            "drift": drift.to_dict(),
-            "decision": decision.to_dict(),
+        with self._mutation_lock:
+            policy, batch, moments, norm, yield_corr, calib, drift, decision = (
+                self._evaluate_wafer_core(
+                    payload=payload, prefer_canary=prefer_canary, persist=persist
+                )
+            )
+            if persist:
+                self._persist_feature_snapshot(
+                    policy=policy,
+                    batch=batch,
+                    norm=norm,
+                    yield_corr=yield_corr,
+                    calib=calib,
+                )
+            return {
+                "ok": True,
+                "policy_version": policy.version,
+                "policy_hash": policy.policy_hash,
+                "wafer": batch.to_summary_dict(),
+                "moments": moments.to_dict(),
+                "normalization": norm.to_dict(),
+                "yield_correction": yield_corr.to_dict(),
+                "calibration": calib.to_dict(),
+                "drift": drift.to_dict(),
+                "decision": decision.to_dict(),
+            }
+
+    def _persist_feature_snapshot(self, policy, batch, norm, yield_corr, calib) -> None:
+        edge_est = yield_corr.ring_estimates["edge_bevel"]
+        ring_fail_rates = {
+            ring: yield_corr.ring_estimates[ring].shrunk_fail_rate for ring in VALID_RINGS
         }
+        upstream = set(yield_corr.reason_codes)
+        upstream.update(calib.ood_reasons)
+        snapshot = WaferFeatureSnapshot(
+            lot_id=batch.lot_id,
+            wafer_id=batch.wafer_id,
+            event_ts=float(batch.event_ts),
+            site_head_id=batch.site_head_id,
+            payload_digest=batch.payload_digest,
+            is_late=batch.is_late,
+            policy_version=policy.version,
+            policy_hash=policy.policy_hash,
+            eb_ipw_yield=yield_corr.eb_ipw_yield_est,
+            raw_yield=yield_corr.raw_yield_est,
+            mean_composite_z=norm.wafer_composite_score,
+            ring_fail_rates=ring_fail_rates,
+            calibrated_defect_prob=calib.calibrated_defect_prob,
+            raw_yield_est=yield_corr.raw_yield_est,
+            ipw_yield_est=yield_corr.ipw_yield_est,
+            total_decided_dies=yield_corr.total_decided_dies,
+            edge_effective_n=yield_corr.edge_effective_n,
+            edge_is_sparse=edge_est.is_sparse,
+            edge_raw_fail_rate=edge_est.raw_fail_rate,
+            edge_prior_fail_rate=edge_est.prior_fail_rate,
+            is_ood=calib.is_ood,
+            ood_reasons=tuple(calib.ood_reasons),
+            all_pass=yield_corr.total_decided_dies > 0 and yield_corr.raw_fail_rate <= 1e-12,
+            all_fail=yield_corr.total_decided_dies > 0 and yield_corr.raw_fail_rate >= 1.0 - 1e-12,
+            upstream_reasons=tuple(sorted(upstream)),
+            created_ts=time.time(),
+        )
+        self.policy_store.save_wafer_feature_snapshot(snapshot)
 
     def withdraw_wafer(self, lot_id: str, wafer_id: str, reason: str = "") -> dict[str, Any]:
-        policy = self.policy_store.get_active_policy()
-        notice = self.ingestor.withdraw_wafer(lot_id, wafer_id)
-        retracted_rows = self.policy_store.mark_wafer_retracted(lot_id, wafer_id, reason=reason)
-        removed_drift, updated_drift = self.drift_sentinel.retract_wafer(lot_id, wafer_id, policy)
-        return {
-            "ok": True,
-            "lot_id": lot_id,
-            "wafer_id": wafer_id,
-            "found_in_ingest": notice.found,
-            "removed_from_drift": removed_drift,
-            "retracted_snapshots": retracted_rows,
-            "affected_wafer_ids": list(notice.affected_wafer_ids),
-            "updated_drift": updated_drift.to_dict(),
-        }
+        """Withdraw a mis-measured wafer and run its causal replay atomically.
+
+        Repeated withdrawal of the same wafer is idempotent: the original replay
+        job is returned and the withdrawal never applies twice.
+        """
+        with self._mutation_lock:
+            policy = self.policy_store.get_active_policy()
+            notice = self.ingestor.withdraw_wafer(lot_id, wafer_id)
+            job, hold_plan, is_new, retracted_rows = self.replay_engine.register_withdrawal(
+                lot_id=lot_id, wafer_id=wafer_id, policy=policy, reason=reason
+            )
+            if is_new:
+                report = self.replay_engine.replay_lot(job.job_id, policy=policy)
+            else:
+                # Idempotent repeat: surface the current state without replaying.
+                report = self._summarize_existing_job(job, policy)
+            # Align the in-memory drift sentinel with the post-replay entries so
+            # subsequent lot summaries reflect the withdrawn wafer's removal.
+            self._sync_sentinel_to_replay(job)
+            updated_drift = self.drift_sentinel.evaluate_as_of(
+                lot_id,
+                as_of_ts=time.time() + 1e9,
+                policy=self.policy_store.get_policy_version(job.policy_version),
+            )
+            return {
+                "ok": True,
+                "lot_id": lot_id,
+                "wafer_id": wafer_id,
+                "idempotent": not is_new,
+                "found_in_ingest": notice.found,
+                "removed_from_drift": is_new,
+                "retracted_snapshots": retracted_rows,
+                "job_id": job.job_id,
+                "replay_seq": job.replay_seq,
+                "affected_wafer_ids": list(notice.affected_wafer_ids),
+                "hold_plan": hold_plan.to_dict(),
+                "replay": report.to_dict() if hasattr(report, "to_dict") else report,
+                "updated_drift": updated_drift.to_dict(),
+            }
+
+    def resume_replay(self, job_id: str, step_budget: int | None = None) -> dict[str, Any]:
+        """Resume an interrupted replay, optionally processing a bounded suffix."""
+        with self._mutation_lock:
+            job = self.policy_store.get_replay_job(job_id)
+            if job is None:
+                raise KeyError(f"Replay job {job_id} not found")
+            policy = self.policy_store.get_policy_version(job.policy_version)
+            report = self.replay_engine.replay_lot(
+                job_id, policy=policy, step_budget=step_budget
+            )
+            self._sync_sentinel_to_replay(job)
+            return {"ok": True, "replay": report.to_dict()}
+
+    def get_replay_job(self, job_id: str) -> dict[str, Any]:
+        job = self.policy_store.get_replay_job(job_id)
+        if job is None:
+            raise KeyError(f"Replay job {job_id} not found")
+        return job.to_dict()
+
+    def list_replay_jobs(self, lot_id: str | None = None) -> list[dict[str, Any]]:
+        status = None
+        jobs = self.policy_store.list_replay_jobs(lot_id=lot_id, status=status)
+        return [j.to_dict() for j in jobs]
+
+    def _summarize_existing_job(self, job, policy):
+        return self.replay_engine.replay_lot(job.job_id, policy=policy, step_budget=0)
+
+    def _sync_sentinel_to_replay(self, job) -> None:
+        """Rebuild the in-memory drift sentinel from retained feature snapshots."""
+        policy = self.policy_store.get_policy_version(job.policy_version)
+        entries = self.replay_engine.build_retained_drift_entries(job.lot_id, policy)
+        self.drift_sentinel.clear_lot_state(job.lot_id)
+        target = self.drift_sentinel._ensure_lot_synced(job.lot_id, policy)
+        target.clear()
+        target.update(entries)
+        if target:
+            latest_ts = max(e.event_ts for e in target.values())
+            report = self.drift_sentinel.evaluate_as_of(
+                job.lot_id, as_of_ts=latest_ts, policy=policy
+            )
+            self.drift_sentinel._persist_checkpoint(job.lot_id, policy, target, report)
+
+    def get_release_manifest(self, lot_id: str) -> dict[str, Any]:
+        """Report the wafers that may still be released after withdrawals/replays."""
+        with self._mutation_lock:
+            policy = self.policy_store.get_active_policy()
+            manifest = self.replay_engine.build_release_manifest(lot_id, policy)
+            return {"ok": True, "manifest": manifest.to_dict()}
 
     def get_lot_summary(self, lot_id: str, as_of_ts: float | str | None = None) -> dict[str, Any]:
-        policy = self.policy_store.get_active_policy()
-        cutoff = parse_utc_timestamp(as_of_ts) if as_of_ts is not None else time.time() + 1e9
-        drift = self.drift_sentinel.evaluate_as_of(lot_id, as_of_ts=cutoff, policy=policy)
-        decisions = self.policy_store.list_decisions(lot_id=lot_id, include_retracted=False, limit=100)
-        return {
-            "ok": True,
-            "lot_id": lot_id,
-            "policy_version": policy.version,
-            "policy_hash": policy.policy_hash,
-            "drift": drift.to_dict(),
-            "active_decision_count": len(decisions),
-            "latest_decision": decisions[-1].to_dict() if decisions else None,
-        }
+        with self._mutation_lock:
+            policy = self.policy_store.get_active_policy()
+            cutoff = parse_utc_timestamp(as_of_ts) if as_of_ts is not None else time.time() + 1e9
+            drift = self.drift_sentinel.evaluate_as_of(lot_id, as_of_ts=cutoff, policy=policy)
+            decisions = self.policy_store.list_active_decisions(lot_id=lot_id)
+            manifest = self.replay_engine.build_release_manifest(lot_id, policy)
+            open_jobs = self.policy_store.list_replay_jobs(
+                lot_id=lot_id, status=ReplayJobStatus.RUNNING
+            ) + self.policy_store.list_replay_jobs(lot_id=lot_id, status=ReplayJobStatus.PENDING)
+            return {
+                "ok": True,
+                "lot_id": lot_id,
+                "policy_version": policy.version,
+                "policy_hash": policy.policy_hash,
+                "drift": drift.to_dict(),
+                "active_decision_count": len(decisions),
+                "latest_decision": decisions[-1].to_dict() if decisions else None,
+                "release_manifest": manifest.to_dict(),
+                "open_replay_job_ids": [j.job_id for j in open_jobs],
+            }
 
     def list_decisions(
         self,
@@ -458,6 +622,31 @@ class WaferProbeCoordinator:
                 "peak": round(peak_bytes / 1024.0, 2),
             },
         }
+
+    def run_replay_check(self, wafers: int = 30, seed: int = 20261208) -> dict[str, Any]:
+        """Drive out-of-order replay vs full recompute and assert equivalence/budget."""
+        rng = random.Random(seed)
+        lot_id = "LOT-REPLAY-CHECK"
+        base_ts = 1765300000.0
+        bad_index = max(1, wafers // 4)
+        for i in range(wafers):
+            fail_prob = 0.85 if i == bad_index else (0.04 + 0.01 * (i % 4))
+            payload = _generate_synthetic_wafer(
+                rng,
+                lot_id,
+                f"WAF-RC-{i:03d}",
+                base_ts + i * 30.0,
+                edge_fail_prob=fail_prob,
+                center_fail_prob=0.02,
+                edge_die_count=2,
+                compact_profile=True,
+            )
+            self.evaluate_wafer(payload)
+        policy = self.policy_store.get_active_policy()
+        result = self.replay_engine.verify_replay_against_full_recompute(
+            lot_id, f"WAF-RC-{bad_index:03d}", policy
+        )
+        return {"ok": bool(result["terminal_state_identical"]), **result}
 
     def run_fuzz(self, seed: int = 42, iterations: int = 40) -> dict[str, Any]:
         rng = random.Random(seed)

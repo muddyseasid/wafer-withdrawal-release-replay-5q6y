@@ -79,13 +79,19 @@
 - `LOT_DRIFT_WARN` / `LOT_DRIFT_ALERT` / `CONSECUTIVE_LOT_DRIFT_STOP`
 - `CONSTANT_CHANNEL_DETECTED` / `STUCK_SENSOR_FILTERED`
 - `EMPTY_DRIFT_WINDOW` / `ALL_PASS_DEGENERATE` / `ALL_FAIL_DEGENERATE`
-- `LATE_WAFER_ACCEPTED` / `WAFER_WITHDRAWN_REPLAYED`
+- `LATE_WAFER_ACCEPTED` / `WAFER_WITHDRAWN_REPLAYED` / `REPLAY_POLICY_VERSION_SKIPPED`
 
 ## 4. 工艺版本与回滚接口规约
 
 - `POST /api/v1/policies/publish` 需提供 `expected_version` 与待变更字段；若数据库中当前激活版本与 `expected_version` 不符，返回 HTTP `409 Conflict` 与 `VERSION_CONFLICT` 错误码。
 - `POST /api/v1/policies/rollback` 需提供 `expected_version` 与 `target_version`；回滚成功后生成新版本记录或恢复目标活跃状态，同时清理不匹配新版本摘要的历史漂移检查点。
-- `POST /api/v1/wafers/withdraw` 标记指定晶圆已撤回，从对应批次滑窗移除其贡献并重算该事件时刻之后的漂移状态。
+- `POST /api/v1/wafers/withdraw` 标记指定晶圆已撤回，从对应批次滑窗移除其贡献并重算该事件时刻之后的漂移状态。撤回是幂等的：同一晶圆重复撤回返回首个重放任务且不重复生效；返回体包含重放任务 `job_id`、临时扣留计划 `hold_plan` 与重放报告 `replay`。
+- `POST /api/v1/lots/<lot_id>/replay/resume` 按可选 `step_budget` 断点续算未完成的因果重放任务；不传 `job_id` 时自动选取该批次首个未完成任务。
+- `GET /api/v1/lots/<lot_id>/replay/jobs` 列出批次下的重放任务及其状态（`PENDING`/`RUNNING`/`COMPLETED`）。
+- `GET /api/v1/lots/<lot_id>/release-manifest` 返回撤回/重放后仍可放行的晶圆清单（含撤回片、临时扣留片与每张放行片的门控状态）。
+- 重放任务在创建时锁定 `(policy_version, policy_hash)`；并发换版期间，同一重放任务的漂移计算与裁决始终使用锁定的同版基线，版本不符的历史片标记 `SKIPPED_VERSION_MISMATCH` 并保持门控直到重新评估。
+- 重算期间的临时扣留仅作用于撤回时刻之后、当前本可 `RELEASE` 的下游片，按校准缺陷概率等逃逸风险指标取风险最高的 `replay_hold_quota`（默认 3）张；早于撤回片的晶圆与本就无法出站的扣留/停线/复测片不占用扣留名额。
+- 乱序电测回放（仅重算受影响后缀）与全量复算的终态裁决必须逐片一致；增量重放处理的晶圆数为全量的子集，逐片计算与持久化步骤完全相同，因此逐片工作集与峰值内存不超过全量复算（固定任务建账开销与批量无关）。可通过 `python3 -m wafer_probe_stat.cli replay-check` 复现该等价与资源对比。
 
 ## 5. 数值稳定性与性能运行目标
 

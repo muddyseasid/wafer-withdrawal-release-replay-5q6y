@@ -8,7 +8,11 @@ from .contracts import (
     PolicyNotFoundError,
     PolicyStatus,
     PolicyVersionConflictError,
+    ReplayJob,
+    ReplayJobStatus,
     RingPolicySpec,
+    WaferFeatureSnapshot,
+    WaferGateStatus,
 )
 from .service import FabPolicyWalStore, load_default_policy_payload
 
@@ -21,6 +25,10 @@ __all__ = [
     "PolicyNotFoundError",
     "PolicyStatus",
     "PolicyVersionConflictError",
+    "ReplayJob",
+    "ReplayJobStatus",
     "RingPolicySpec",
+    "WaferFeatureSnapshot",
+    "WaferGateStatus",
     "load_default_policy_payload",
 ]

@@ -1,4 +1,4 @@
-.PHONY: test demo bench fuzz serve
+.PHONY: test demo bench fuzz replay-check serve
 
 PYTHONPATH := src
 
@@ -13,6 +13,9 @@ bench:
 
 fuzz:
 	PYTHONPATH=$(PYTHONPATH) python3 -m wafer_probe_stat.cli fuzz --seed 42 --iterations 40
+
+replay-check:
+	PYTHONPATH=$(PYTHONPATH) python3 -m wafer_probe_stat.cli replay-check --wafers 30
 
 serve:
 	PYTHONPATH=$(PYTHONPATH) python3 -m wafer_probe_stat.cli serve --host 0.0.0.0 --port 8000

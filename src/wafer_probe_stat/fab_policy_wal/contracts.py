@@ -218,6 +218,21 @@ class DecisionSnapshot:
         }
 
 
+class ReplayJobStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+
+
+class WaferGateStatus(str, Enum):
+    """Gate state of a wafer while a causal replay job is in flight."""
+
+    RELEASABLE = "RELEASABLE"
+    PROVISIONAL_HOLD = "PROVISIONAL_HOLD"
+    FINALIZED = "FINALIZED"
+    SKIPPED_VERSION_MISMATCH = "SKIPPED_VERSION_MISMATCH"
+
+
 @dataclass(frozen=True)
 class DriftCheckpoint:
     lot_id: str
@@ -228,3 +243,142 @@ class DriftCheckpoint:
     consecutive_alerts: int
     state: dict[str, Any]
     updated_ts: float
+
+
+@dataclass(frozen=True)
+class WaferFeatureSnapshot:
+    """Deterministic per-wafer features captured at first evaluation.
+
+    These are the exact inputs the drift sentinel and disposition arbiter need,
+    so a causal replay can rebuild verdicts without re-parsing any raw die stream.
+    """
+
+    lot_id: str
+    wafer_id: str
+    event_ts: float
+    site_head_id: str
+    payload_digest: str
+    is_late: bool
+    policy_version: int
+    policy_hash: str
+    eb_ipw_yield: float
+    raw_yield: float
+    mean_composite_z: float
+    ring_fail_rates: dict[str, float]
+    calibrated_defect_prob: float
+    raw_yield_est: float
+    ipw_yield_est: float
+    total_decided_dies: int
+    edge_effective_n: float
+    edge_is_sparse: bool
+    edge_raw_fail_rate: float | None
+    edge_prior_fail_rate: float
+    is_ood: bool
+    ood_reasons: tuple[str, ...]
+    all_pass: bool
+    all_fail: bool
+    upstream_reasons: tuple[str, ...] = field(default_factory=tuple)
+    created_ts: float = 0.0
+
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "lot_id": self.lot_id,
+            "wafer_id": self.wafer_id,
+            "event_ts": self.event_ts,
+            "site_head_id": self.site_head_id,
+            "payload_digest": self.payload_digest,
+            "is_late": self.is_late,
+            "policy_version": self.policy_version,
+            "policy_hash": self.policy_hash,
+            "eb_ipw_yield": self.eb_ipw_yield,
+            "raw_yield": self.raw_yield,
+            "mean_composite_z": self.mean_composite_z,
+            "ring_fail_rates": dict(self.ring_fail_rates),
+            "calibrated_defect_prob": self.calibrated_defect_prob,
+            "raw_yield_est": self.raw_yield_est,
+            "ipw_yield_est": self.ipw_yield_est,
+            "total_decided_dies": self.total_decided_dies,
+            "edge_effective_n": self.edge_effective_n,
+            "edge_is_sparse": self.edge_is_sparse,
+            "edge_raw_fail_rate": self.edge_raw_fail_rate,
+            "edge_prior_fail_rate": self.edge_prior_fail_rate,
+            "is_ood": self.is_ood,
+            "ood_reasons": list(self.ood_reasons),
+            "all_pass": self.all_pass,
+            "all_fail": self.all_fail,
+            "upstream_reasons": list(self.upstream_reasons),
+            "created_ts": self.created_ts,
+        }
+
+    @classmethod
+    def from_state_dict(cls, raw: dict[str, Any]) -> "WaferFeatureSnapshot":
+        return cls(
+            lot_id=str(raw["lot_id"]),
+            wafer_id=str(raw["wafer_id"]),
+            event_ts=float(raw["event_ts"]),
+            site_head_id=str(raw["site_head_id"]),
+            payload_digest=str(raw["payload_digest"]),
+            is_late=bool(raw.get("is_late", False)),
+            policy_version=int(raw["policy_version"]),
+            policy_hash=str(raw["policy_hash"]),
+            eb_ipw_yield=float(raw["eb_ipw_yield"]),
+            raw_yield=float(raw["raw_yield"]),
+            mean_composite_z=float(raw["mean_composite_z"]),
+            ring_fail_rates={k: float(v) for k, v in raw["ring_fail_rates"].items()},
+            calibrated_defect_prob=float(raw["calibrated_defect_prob"]),
+            raw_yield_est=float(raw["raw_yield_est"]),
+            ipw_yield_est=float(raw["ipw_yield_est"]),
+            total_decided_dies=int(raw["total_decided_dies"]),
+            edge_effective_n=float(raw["edge_effective_n"]),
+            edge_is_sparse=bool(raw["edge_is_sparse"]),
+            edge_raw_fail_rate=(
+                None if raw.get("edge_raw_fail_rate") is None else float(raw["edge_raw_fail_rate"])
+            ),
+            edge_prior_fail_rate=float(raw["edge_prior_fail_rate"]),
+            is_ood=bool(raw["is_ood"]),
+            ood_reasons=tuple(raw.get("ood_reasons", ())),
+            all_pass=bool(raw.get("all_pass", False)),
+            all_fail=bool(raw.get("all_fail", False)),
+            upstream_reasons=tuple(raw.get("upstream_reasons", ())),
+            created_ts=float(raw.get("created_ts", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class ReplayJob:
+    """A resumable, idempotent causal replay triggered by a wafer withdrawal."""
+
+    job_id: str
+    lot_id: str
+    withdrawn_wafer_id: str
+    withdrawn_event_ts: float
+    policy_version: int
+    policy_hash: str
+    status: ReplayJobStatus
+    recalculate_from_ts: float
+    last_processed_ts: float
+    processed_wafer_ids: tuple[str, ...]
+    held_wafer_ids: tuple[str, ...]
+    superseded_decision_count: int
+    replay_seq: int
+    created_ts: float
+    updated_ts: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "lot_id": self.lot_id,
+            "withdrawn_wafer_id": self.withdrawn_wafer_id,
+            "withdrawn_event_ts": self.withdrawn_event_ts,
+            "policy_version": self.policy_version,
+            "policy_hash": self.policy_hash,
+            "status": self.status.value,
+            "recalculate_from_ts": self.recalculate_from_ts,
+            "last_processed_ts": self.last_processed_ts,
+            "processed_wafer_ids": list(self.processed_wafer_ids),
+            "held_wafer_ids": list(self.held_wafer_ids),
+            "superseded_decision_count": self.superseded_decision_count,
+            "replay_seq": self.replay_seq,
+            "created_ts": self.created_ts,
+            "updated_ts": self.updated_ts,
+        }

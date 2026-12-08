@@ -82,6 +82,7 @@
     "hold_max_prob": 0.68,
     "min_edge_effective_n": 4.0,
     "edge_preserve_margin": 0.06,
-    "stop_lot_consecutive_alerts": 2
+    "stop_lot_consecutive_alerts": 2,
+    "replay_hold_quota": 3
   }
 }

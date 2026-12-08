@@ -21,6 +21,9 @@ ROUTE_SPEC: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/policies/rollback", "summary": "Rollback policy version and clear stale drift state"},
     {"method": "POST", "path": "/api/v1/wafers/evaluate", "summary": "Evaluate wafer probe stream and persist disposition"},
     {"method": "POST", "path": "/api/v1/wafers/withdraw", "summary": "Withdraw late or erroneous wafer and replay lot drift"},
+    {"method": "POST", "path": "/api/v1/lots/<lot_id>/replay/resume", "summary": "Resume an interrupted causal replay job"},
+    {"method": "GET", "path": "/api/v1/lots/<lot_id>/replay/jobs", "summary": "List causal replay jobs for a lot"},
+    {"method": "GET", "path": "/api/v1/lots/<lot_id>/release-manifest", "summary": "List wafers still releasable after withdrawals"},
     {"method": "GET", "path": "/api/v1/lots/<lot_id>/summary", "summary": "Fetch causal lot drift and decision summary"},
     {"method": "GET", "path": "/api/v1/decisions", "summary": "Query persisted idempotent wafer decision ledger"},
 ]
@@ -124,6 +127,23 @@ class WaferProbeRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, summary)
                     return
 
+            if path.startswith("/api/v1/lots/") and path.endswith("/release-manifest"):
+                parts = path.split("/")
+                if len(parts) == 6 and parts[4]:
+                    lot_id = parts[4]
+                    self._send_json(HTTPStatus.OK, coord.get_release_manifest(lot_id))
+                    return
+
+            if path.startswith("/api/v1/lots/") and path.endswith("/replay/jobs"):
+                parts = path.split("/")
+                if len(parts) == 7 and parts[4]:
+                    lot_id = parts[4]
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "jobs": coord.list_replay_jobs(lot_id=lot_id)},
+                    )
+                    return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
         except (ValueError, KeyError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -150,6 +170,24 @@ class WaferProbeRequestHandler(BaseHTTPRequestHandler):
                 result = coord.withdraw_wafer(lot_id=lot_id, wafer_id=wafer_id, reason=reason)
                 self._send_json(HTTPStatus.OK, result)
                 return
+
+            if path.endswith("/replay/resume") and path.startswith("/api/v1/lots/"):
+                parts = path.split("/")
+                if len(parts) == 7 and parts[4]:
+                    lot_id = parts[4]
+                    job_id = str(body.get("job_id", ""))
+                    if not job_id:
+                        jobs = coord.list_replay_jobs(lot_id=lot_id)
+                        open_jobs = [j for j in jobs if j["status"] != "COMPLETED"]
+                        if not open_jobs:
+                            raise KeyError(f"No resumable replay job for lot {lot_id}")
+                        job_id = open_jobs[0]["job_id"]
+                    step_budget = body.get("step_budget")
+                    result = coord.resume_replay(
+                        job_id, step_budget=None if step_budget is None else int(step_budget)
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
 
             if path == "/api/v1/policies/publish":
                 expected_version = int(body["expected_version"])

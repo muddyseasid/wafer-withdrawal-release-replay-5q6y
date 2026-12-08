@@ -133,6 +133,114 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(wd["retracted_snapshots"], 1)
         self.assertEqual(wd["updated_drift"]["drift_level"], "EMPTY_WINDOW")
 
+    def _healthy_wafer(self, lot_id: str, wafer_id: str, ts: str) -> dict:
+        return {
+            "lot_id": lot_id,
+            "wafer_id": wafer_id,
+            "event_ts": ts,
+            "site_head_id": "HEAD_0",
+            "dies": [
+                {"die_id": f"{wafer_id}-C{i}", "ring": "center", "passed": True,
+                 "channels": {"vth": 0.422, "iddq": 8.6, "rds": 42.1}, "units": {"vth": "V"}}
+                for i in range(8)
+            ]
+            + [
+                {"die_id": f"{wafer_id}-E{i}", "ring": "edge_bevel", "passed": True,
+                 "channels": {"vth": 437.0, "iddq": 12.1, "rds": 48.0}}
+                for i in range(6)
+            ],
+        }
+
+    def _bad_wafer(self, lot_id: str, wafer_id: str, ts: str) -> dict:
+        body = self._healthy_wafer(lot_id, wafer_id, ts)
+        for die in body["dies"]:
+            die["passed"] = False
+        return body
+
+    def test_http_withdraw_replay_release_manifest_and_idempotency(self) -> None:
+        lot_id = "LOT-RPL-HTTP"
+        for i in range(5):
+            body = (
+                self._bad_wafer(lot_id, "W-BAD", "2026-12-08T10:02:00+08:00")
+                if i == 2
+                else self._healthy_wafer(lot_id, f"W-{i}", f"2026-12-08T10:0{i}:00+08:00")
+            )
+            code, res = self._http_json("POST", "/api/v1/wafers/evaluate", body)
+            self.assertEqual(code, 200)
+
+        code_m, manifest_before = self._http_json(
+            "GET", f"/api/v1/lots/{lot_id}/release-manifest"
+        )
+        self.assertEqual(code_m, 200)
+        self.assertTrue(manifest_before["ok"])
+
+        code_w, wd = self._http_json(
+            "POST", "/api/v1/wafers/withdraw",
+            {"lot_id": lot_id, "wafer_id": "W-BAD", "reason": "probe mis-seat"},
+        )
+        self.assertEqual(code_w, 200)
+        self.assertFalse(wd["idempotent"])
+        self.assertEqual(wd["replay"]["status"], "COMPLETED")
+        self.assertIn("hold_plan", wd)
+
+        # Repeated withdrawal is idempotent and returns the same replay job.
+        code_w2, wd2 = self._http_json(
+            "POST", "/api/v1/wafers/withdraw",
+            {"lot_id": lot_id, "wafer_id": "W-BAD", "reason": "again"},
+        )
+        self.assertEqual(code_w2, 200)
+        self.assertTrue(wd2["idempotent"])
+        self.assertEqual(wd["job_id"], wd2["job_id"])
+
+        # The manifest no longer offers the withdrawn wafer.
+        _, manifest_after = self._http_json(
+            "GET", f"/api/v1/lots/{lot_id}/release-manifest"
+        )
+        entry_ids = {e["wafer_id"] for e in manifest_after["manifest"]["entries"]}
+        self.assertNotIn("W-BAD", entry_ids)
+        self.assertIn("W-BAD", manifest_after["manifest"]["withdrawn_wafer_ids"])
+
+        # Replay jobs are queryable and the lot summary embeds the manifest.
+        code_j, jobs = self._http_json("GET", f"/api/v1/lots/{lot_id}/replay/jobs")
+        self.assertEqual(code_j, 200)
+        self.assertEqual(len(jobs["jobs"]), 1)
+
+        code_s, summary = self._http_json("GET", f"/api/v1/lots/{lot_id}/summary")
+        self.assertEqual(code_s, 200)
+        self.assertIn("release_manifest", summary)
+        self.assertEqual(
+            summary["release_manifest"]["withdrawn_wafer_ids"], ["W-BAD"]
+        )
+
+    def test_http_resumable_replay_via_step_budget(self) -> None:
+        lot_id = "LOT-RESUME-HTTP"
+        for i in range(8):
+            body = (
+                self._bad_wafer(lot_id, "W-BAD", "2026-12-08T10:01:00+08:00")
+                if i == 1
+                else self._healthy_wafer(lot_id, f"W-{i}", f"2026-12-08T11:0{i}:00+08:00")
+            )
+            self._http_json("POST", "/api/v1/wafers/evaluate", body)
+
+        # Register via withdraw but force chunked resume through the resume endpoint.
+        code_w, wd = self._http_json(
+            "POST", "/api/v1/wafers/withdraw",
+            {"lot_id": lot_id, "wafer_id": "W-BAD", "reason": "bad"},
+        )
+        self.assertEqual(code_w, 200)
+        job_id = wd["job_id"]
+        statuses = set()
+        for _ in range(8):
+            code_r, resume = self._http_json(
+                "POST", f"/api/v1/lots/{lot_id}/replay/resume",
+                {"job_id": job_id, "step_budget": 2},
+            )
+            self.assertEqual(code_r, 200)
+            statuses.add(resume["replay"]["status"])
+            if resume["replay"]["completed"]:
+                break
+        self.assertIn("COMPLETED", statuses)
+
     def test_http_policy_publish_conflict_and_rollback(self) -> None:
         code_p, pub = self._http_json(
             "POST",

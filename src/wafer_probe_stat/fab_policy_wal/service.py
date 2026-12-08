@@ -19,6 +19,10 @@ from .contracts import (
     PolicyNotFoundError,
     PolicyStatus,
     PolicyVersionConflictError,
+    ReplayJob,
+    ReplayJobStatus,
+    WaferFeatureSnapshot,
+    WaferGateStatus,
 )
 
 
@@ -128,8 +132,77 @@ class FabPolicyWalStore:
                     detail_json TEXT NOT NULL,
                     created_ts REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS wafer_feature_snapshots (
+                    lot_id TEXT NOT NULL,
+                    wafer_id TEXT NOT NULL,
+                    event_ts REAL NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    retracted INTEGER NOT NULL DEFAULT 0,
+                    created_ts REAL NOT NULL,
+                    PRIMARY KEY (lot_id, wafer_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_feature_lot_event
+                    ON wafer_feature_snapshots(lot_id, retracted, event_ts);
+
+                CREATE TABLE IF NOT EXISTS replay_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    lot_id TEXT NOT NULL,
+                    withdrawn_wafer_id TEXT NOT NULL,
+                    withdrawn_event_ts REAL NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    recalculate_from_ts REAL NOT NULL,
+                    last_processed_ts REAL NOT NULL,
+                    replay_seq INTEGER NOT NULL,
+                    processed_json TEXT NOT NULL,
+                    held_json TEXT NOT NULL,
+                    superseded_decision_count INTEGER NOT NULL DEFAULT 0,
+                    created_ts REAL NOT NULL,
+                    updated_ts REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_replay_jobs_lot_status
+                    ON replay_jobs(lot_id, status);
+
+                CREATE TABLE IF NOT EXISTS replay_gates (
+                    lot_id TEXT NOT NULL,
+                    wafer_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    gate_status TEXT NOT NULL,
+                    updated_ts REAL NOT NULL,
+                    PRIMARY KEY (lot_id, wafer_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS wafer_withdrawals (
+                    lot_id TEXT NOT NULL,
+                    wafer_id TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_ts REAL NOT NULL,
+                    PRIMARY KEY (lot_id, wafer_id)
+                );
                 """
             )
+            self._migrate_decision_supersession()
+
+    def _migrate_decision_supersession(self) -> None:
+        """Add supersession columns when opening a database created by an older schema."""
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(decision_snapshots)")}
+        if "superseded_by_job" not in cols:
+            self._conn.execute(
+                "ALTER TABLE decision_snapshots ADD COLUMN superseded_by_job TEXT"
+            )
+        if "replay_seq" not in cols:
+            self._conn.execute("ALTER TABLE decision_snapshots ADD COLUMN replay_seq INTEGER NOT NULL DEFAULT 0")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_active_replay "
+            "ON decision_snapshots(lot_id, wafer_id, retracted, superseded_by_job)"
+        )
 
     def _bootstrap_if_empty(self, config_path: str | Path | None) -> None:
         with self._lock:
@@ -512,6 +585,57 @@ class FabPolicyWalStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def upsert_decision_snapshot(
+        self, snapshot: DecisionSnapshot, job_id: str, replay_seq: int
+    ) -> tuple[DecisionSnapshot, bool]:
+        """Insert or replace the active decision for an idempotency key during replay.
+
+        Rows written by a replay carry ``superseded_by_job IS NULL`` so they form
+        the new effective ledger, while the pre-replay row (same key) is replaced.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT idempotency_key FROM decision_snapshots WHERE idempotency_key = ?",
+                    (snapshot.idempotency_key,),
+                ).fetchone()
+                now = snapshot.created_ts or time.time()
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO decision_snapshots(
+                        idempotency_key, lot_id, wafer_id, event_ts, policy_version,
+                        policy_hash, action, calibrated_defect_prob, ipw_yield_est,
+                        raw_yield_est, drift_level, is_ood, reason_codes_json,
+                        evidence_json, retracted, created_ts, superseded_by_job, replay_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        snapshot.idempotency_key,
+                        snapshot.lot_id,
+                        snapshot.wafer_id,
+                        snapshot.event_ts,
+                        snapshot.policy_version,
+                        snapshot.policy_hash,
+                        snapshot.action,
+                        snapshot.calibrated_defect_prob,
+                        snapshot.ipw_yield_est,
+                        snapshot.raw_yield_est,
+                        snapshot.drift_level,
+                        1 if snapshot.is_ood else 0,
+                        json.dumps(list(snapshot.reason_codes)),
+                        json.dumps(snapshot.evidence, sort_keys=True),
+                        1 if snapshot.retracted else 0,
+                        now,
+                        int(replay_seq),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return replace(snapshot, created_ts=now), existing is None
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def mark_wafer_retracted(self, lot_id: str, wafer_id: str, reason: str = "") -> int:
         with self._lock:
             now = time.time()
@@ -598,6 +722,272 @@ class FabPolicyWalStore:
                 }
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # Wafer feature snapshots (deterministic replay inputs)
+    # ------------------------------------------------------------------
+    def save_wafer_feature_snapshot(self, snapshot: WaferFeatureSnapshot) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now = snapshot.created_ts or time.time()
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO wafer_feature_snapshots(
+                        lot_id, wafer_id, event_ts, policy_version, policy_hash,
+                        state_json, retracted, created_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        snapshot.lot_id,
+                        snapshot.wafer_id,
+                        snapshot.event_ts,
+                        snapshot.policy_version,
+                        snapshot.policy_hash,
+                        json.dumps(snapshot.to_state_dict(), sort_keys=True),
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _row_to_feature_snapshot(row: sqlite3.Row) -> WaferFeatureSnapshot:
+        return WaferFeatureSnapshot.from_state_dict(json.loads(row["state_json"]))
+
+    def get_wafer_feature_snapshot(
+        self, lot_id: str, wafer_id: str
+    ) -> WaferFeatureSnapshot | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wafer_feature_snapshots WHERE lot_id = ? AND wafer_id = ?",
+                (lot_id, wafer_id),
+            ).fetchone()
+            return None if row is None else self._row_to_feature_snapshot(row)
+
+    def list_wafer_feature_snapshots(
+        self, lot_id: str, include_retracted: bool = False
+    ) -> list[WaferFeatureSnapshot]:
+        with self._lock:
+            sql = (
+                "SELECT * FROM wafer_feature_snapshots WHERE lot_id = ?"
+                + ("" if include_retracted else " AND retracted = 0")
+                + " ORDER BY event_ts ASC, wafer_id ASC"
+            )
+            rows = self._conn.execute(sql, (lot_id,)).fetchall()
+            return [self._row_to_feature_snapshot(r) for r in rows]
+
+    def mark_feature_snapshot_retracted(self, lot_id: str, wafer_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE wafer_feature_snapshots SET retracted = 1 WHERE lot_id = ? AND wafer_id = ?",
+                (lot_id, wafer_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Idempotent withdrawal registry: repeated withdrawal applies once
+    # ------------------------------------------------------------------
+    def register_withdrawal(
+        self, lot_id: str, wafer_id: str, job_id: str, reason: str
+    ) -> tuple[bool, str | None]:
+        """Return ``(is_new, existing_job_id)``.
+
+        A second withdrawal of the same wafer is a no-op that returns the job id
+        created by the first withdrawal, so it can never take effect twice.
+        """
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT job_id FROM wafer_withdrawals WHERE lot_id = ? AND wafer_id = ?",
+                (lot_id, wafer_id),
+            ).fetchone()
+            if existing is not None:
+                return False, str(existing["job_id"])
+            self._conn.execute(
+                "INSERT INTO wafer_withdrawals(lot_id, wafer_id, job_id, reason, created_ts) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (lot_id, wafer_id, job_id, reason, time.time()),
+            )
+            return True, None
+
+    def list_withdrawals(self, lot_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM wafer_withdrawals WHERE lot_id = ? ORDER BY created_ts ASC",
+                (lot_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Replay gate state (which wafers are provisionally held during replay)
+    # ------------------------------------------------------------------
+    def upsert_gate(
+        self, lot_id: str, wafer_id: str, job_id: str, gate_status: WaferGateStatus
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO replay_gates(lot_id, wafer_id, job_id, gate_status, updated_ts)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (lot_id, wafer_id, job_id, gate_status.value, time.time()),
+            )
+
+    def get_gate_status(self, lot_id: str, wafer_id: str) -> WaferGateStatus | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT gate_status FROM replay_gates WHERE lot_id = ? AND wafer_id = ?",
+                (lot_id, wafer_id),
+            ).fetchone()
+            return None if row is None else WaferGateStatus(str(row["gate_status"]))
+
+    def list_gates(self, lot_id: str) -> dict[str, WaferGateStatus]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT wafer_id, gate_status FROM replay_gates WHERE lot_id = ?",
+                (lot_id,),
+            ).fetchall()
+            return {str(r["wafer_id"]): WaferGateStatus(str(r["gate_status"])) for r in rows}
+
+    def clear_lot_gates(self, lot_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM replay_gates WHERE lot_id = ?", (lot_id,))
+
+    def clear_finalized_gates(self, lot_id: str) -> None:
+        """Clear resolved gates but keep version-mismatch gates pending re-evaluation."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM replay_gates WHERE lot_id = ? AND gate_status != ?",
+                (lot_id, WaferGateStatus.SKIPPED_VERSION_MISMATCH.value),
+            )
+
+    # ------------------------------------------------------------------
+    # Replay jobs (resumable) and decision supersession
+    # ------------------------------------------------------------------
+    def save_replay_job(self, job: ReplayJob) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO replay_jobs(
+                        job_id, lot_id, withdrawn_wafer_id, withdrawn_event_ts,
+                        policy_version, policy_hash, status, recalculate_from_ts,
+                        last_processed_ts, replay_seq, processed_json, held_json,
+                        superseded_decision_count, created_ts, updated_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job.job_id,
+                        job.lot_id,
+                        job.withdrawn_wafer_id,
+                        job.withdrawn_event_ts,
+                        job.policy_version,
+                        job.policy_hash,
+                        job.status.value,
+                        job.recalculate_from_ts,
+                        job.last_processed_ts,
+                        job.replay_seq,
+                        json.dumps(list(job.processed_wafer_ids)),
+                        json.dumps(list(job.held_wafer_ids)),
+                        job.superseded_decision_count,
+                        job.created_ts,
+                        job.updated_ts,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _row_to_replay_job(row: sqlite3.Row) -> ReplayJob:
+        return ReplayJob(
+            job_id=str(row["job_id"]),
+            lot_id=str(row["lot_id"]),
+            withdrawn_wafer_id=str(row["withdrawn_wafer_id"]),
+            withdrawn_event_ts=float(row["withdrawn_event_ts"]),
+            policy_version=int(row["policy_version"]),
+            policy_hash=str(row["policy_hash"]),
+            status=ReplayJobStatus(str(row["status"])),
+            recalculate_from_ts=float(row["recalculate_from_ts"]),
+            last_processed_ts=float(row["last_processed_ts"]),
+            processed_wafer_ids=tuple(json.loads(row["processed_json"])),
+            held_wafer_ids=tuple(json.loads(row["held_json"])),
+            superseded_decision_count=int(row["superseded_decision_count"]),
+            replay_seq=int(row["replay_seq"]),
+            created_ts=float(row["created_ts"]),
+            updated_ts=float(row["updated_ts"]),
+        )
+
+    def get_replay_job(self, job_id: str) -> ReplayJob | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM replay_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            return None if row is None else self._row_to_replay_job(row)
+
+    def list_replay_jobs(
+        self, lot_id: str | None = None, status: ReplayJobStatus | None = None
+    ) -> list[ReplayJob]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if lot_id is not None:
+                clauses.append("lot_id = ?")
+                params.append(lot_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status.value)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._conn.execute(
+                f"SELECT * FROM replay_jobs {where} ORDER BY created_ts ASC", params
+            ).fetchall()
+            return [self._row_to_replay_job(r) for r in rows]
+
+    def get_latest_replay_job(self, lot_id: str) -> ReplayJob | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM replay_jobs WHERE lot_id = ? ORDER BY created_ts DESC LIMIT 1",
+                (lot_id,),
+            ).fetchone()
+            return None if row is None else self._row_to_replay_job(row)
+
+    def supersede_lot_decisions_for_job(
+        self, lot_id: str, job_id: str, replay_seq: int, boundary_ts: float
+    ) -> int:
+        """Mark currently-active decisions at/after the withdrawal boundary stale.
+
+        Decisions strictly earlier than the withdrawn wafer are causally
+        unaffected and deliberately keep their original verdict.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE decision_snapshots
+                SET superseded_by_job = ?, replay_seq = ?
+                WHERE lot_id = ? AND retracted = 0 AND superseded_by_job IS NULL
+                  AND event_ts >= ?
+                """,
+                (job_id, int(replay_seq), lot_id, float(boundary_ts)),
+            )
+            return int(cur.rowcount)
+
+    def list_active_decisions(
+        self, lot_id: str, limit: int = 10000
+    ) -> list[DecisionSnapshot]:
+        """Current effective decisions: not retracted and not superseded by a replay."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM decision_snapshots
+                WHERE lot_id = ? AND retracted = 0 AND superseded_by_job IS NULL
+                ORDER BY event_ts ASC, created_ts ASC LIMIT ?
+                """,
+                (lot_id, int(limit)),
+            ).fetchall()
+            return [self._row_to_snapshot(r) for r in rows]
 
     def wal_mode_status(self) -> dict[str, Any]:
         with self._lock:
